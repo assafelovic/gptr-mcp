@@ -6,14 +6,15 @@ to conduct web research and generate reports via the MCP protocol.
 """
 
 import os
-import sys
 import uuid
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 from fastapi.responses import JSONResponse
 from fastmcp import FastMCP
 from gpt_researcher import GPTResearcher
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 
 # Load environment variables
 load_dotenv()
@@ -21,12 +22,14 @@ load_dotenv()
 from utils import (
     research_store,
     create_success_response, 
+    create_error_response,
     handle_exception,
     get_researcher_by_id, 
     format_sources_for_response,
     format_context_with_sources, 
     store_research_results,
-    create_research_prompt
+    create_research_prompt,
+    validate_research_query
 )
 
 logging.basicConfig(
@@ -59,6 +62,11 @@ async def research_resource(topic: str) -> str:
     Returns:
         String containing the research context with source information
     """
+    valid, topic_or_error = validate_research_query(topic)
+    if not valid:
+        return f"Error: {topic_or_error}"
+    topic = topic_or_error
+
     # Check if we've already researched this topic
     if topic in research_store:
         logger.info(f"Returning cached research for topic: {topic}")
@@ -75,9 +83,9 @@ async def research_resource(topic: str) -> str:
         await researcher.conduct_research()
         
         # Get the context and sources
-        context = researcher.get_research_context()
-        sources = researcher.get_research_sources()
-        source_urls = researcher.get_source_urls()
+        context = researcher.get_research_context() or ""
+        sources = researcher.get_research_sources() or []
+        source_urls = researcher.get_source_urls() or []
         
         # Format with sources included
         formatted_context = format_context_with_sources(topic, context, sources)
@@ -103,6 +111,10 @@ async def deep_research(query: str) -> Dict[str, Any]:
         Dict containing research status, ID, and the actual research context and sources
         that can be used directly by LLMs for context enrichment
     """
+    valid, query_or_error = validate_research_query(query)
+    if not valid:
+        return create_error_response(query_or_error)
+    query = query_or_error
     logger.info(f"Conducting research on query: {query}...")
     
     # Generate a unique ID for this research session
@@ -118,9 +130,9 @@ async def deep_research(query: str) -> Dict[str, Any]:
         logger.info(f"Research completed for ID: {research_id}")
         
         # Get the research context and sources
-        context = researcher.get_research_context()
-        sources = researcher.get_research_sources()
-        source_urls = researcher.get_source_urls()
+        context = researcher.get_research_context() or ""
+        sources = researcher.get_research_sources() or []
+        source_urls = researcher.get_source_urls() or []
         
         # Store in the research store for the resource API
         store_research_results(query, context, sources, source_urls)
@@ -150,6 +162,10 @@ async def quick_search(query: str) -> Dict[str, Any]:
     Returns:
         Dict containing search results and snippets
     """
+    valid, query_or_error = validate_research_query(query)
+    if not valid:
+        return create_error_response(query_or_error)
+    query = query_or_error
     logger.info(f"Performing quick search on query: {query}...")
     
     # Generate a unique ID for this search session
@@ -168,7 +184,7 @@ async def quick_search(query: str) -> Dict[str, Any]:
             "search_id": search_id,
             "query": query,
             "result_count": len(search_results) if search_results else 0,
-            "search_results": search_results
+            "search_results": search_results or []
         })
     except Exception as e:
         return handle_exception(e, "Quick search")
@@ -197,8 +213,8 @@ async def write_report(research_id: str, custom_prompt: Optional[str] = None) ->
         report = await researcher.write_report(custom_prompt=custom_prompt)
         
         # Get additional information
-        sources = researcher.get_research_sources()
-        costs = researcher.get_costs()
+        sources = researcher.get_research_sources() or []
+        costs = researcher.get_costs() or {}
         
         return create_success_response({
             "report": report,
@@ -224,8 +240,8 @@ async def get_research_sources(research_id: str) -> Dict[str, Any]:
     if not success:
         return error
     
-    sources = researcher.get_research_sources()
-    source_urls = researcher.get_source_urls()
+    sources = researcher.get_research_sources() or []
+    source_urls = researcher.get_source_urls() or []
     
     return create_success_response({
         "sources": format_sources_for_response(sources),
@@ -248,7 +264,7 @@ async def get_research_context(research_id: str) -> Dict[str, Any]:
     if not success:
         return error
     
-    context = researcher.get_research_context()
+    context = researcher.get_research_context() or ""
     
     return create_success_response({
         "context": context
@@ -274,48 +290,124 @@ def research_query(topic: str, goal: str, report_format: str = "research_report"
 async def health_check(request):
     return JSONResponse({"status": "healthy", "service": "mcp-server"})
 
+SUPPORTED_TRANSPORTS = {"stdio", "sse", "streamable-http", "http"}
+
+
+def resolve_transport() -> str:
+    """Resolve the configured transport without corrupting stdio's JSON-RPC stream."""
+    configured = os.getenv("MCP_TRANSPORT", "").strip().lower()
+    if configured:
+        transport = "streamable-http" if configured == "http" else configured
+        if transport not in SUPPORTED_TRANSPORTS:
+            raise ValueError(
+                f"Unsupported MCP_TRANSPORT '{configured}'. "
+                "Use stdio, sse, http, or streamable-http."
+            )
+        return transport
+
+    docker_container = os.getenv("DOCKER_CONTAINER", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if os.path.exists("/.dockerenv") or docker_container:
+        return "streamable-http"
+    return "stdio"
+
+
+def resolve_port() -> int:
+    raw_port = os.getenv("PORT", "8000").strip()
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError(f"PORT must be an integer, got '{raw_port}'") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"PORT must be between 1 and 65535, got '{port}'")
+    return port
+
+
+def resolve_cors_origins() -> list[str]:
+    raw_origins = os.getenv("MCP_ALLOWED_ORIGINS", "*")
+    origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+    return origins or ["*"]
+
+
+def build_http_middleware() -> list[Middleware]:
+    allow_origins = resolve_cors_origins()
+    allow_credentials = (
+        "*" not in allow_origins
+        and os.getenv("MCP_CORS_ALLOW_CREDENTIALS", "false").strip().lower()
+        in {"1", "true", "yes"}
+    )
+    return [
+        Middleware(
+            CORSMiddleware,
+            allow_origins=allow_origins,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+            expose_headers=[
+                "Mcp-Session-Id",
+                "mcp-session-id",
+                "Mcp-Protocol-Version",
+            ],
+            allow_credentials=allow_credentials,
+        )
+    ]
+
+
+def has_llm_provider() -> bool:
+    provider_keys = (
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+    )
+    return any(os.getenv(key, "").strip() for key in provider_keys)
+
+
 def run_server():
     """Run the MCP server using FastMCP's built-in event loop handling."""
-    # Check if API keys are set
-    if not os.getenv("OPENAI_API_KEY"):
-        logger.error("OPENAI_API_KEY not found. Please set it in your .env file.")
+    if not has_llm_provider():
+        logger.error(
+            "No LLM provider key found. Set OPENAI_API_KEY, OPENROUTER_API_KEY, "
+            "ANTHROPIC_API_KEY, GOOGLE_API_KEY, or GEMINI_API_KEY."
+        )
         return
 
-    # Determine transport based on environment
-    transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
-    
-    # Auto-detect Docker environment
-    if os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER"):
-        transport = "sse"
-        logger.info("Docker environment detected, using SSE transport")
-    
-    # Add startup message
-    logger.info(f"Starting GPT Researcher MCP Server with {transport} transport...")
-    print(f"🚀 GPT Researcher MCP Server starting with {transport} transport...")
-    print("   Check researcher_mcp_server.log for details")
-
-    # Let FastMCP handle the event loop
     try:
+        transport = resolve_transport()
+        logger.info(f"Starting GPT Researcher MCP Server with {transport} transport...")
+
         if transport == "stdio":
-            logger.info("Using STDIO transport (Claude Desktop compatible)")
-            mcp.run(transport="stdio")
+            mcp.run(transport="stdio", show_banner=False)
         elif transport == "sse":
-            mcp.run(transport="sse", host="0.0.0.0", port=8000)
-        elif transport == "streamable-http":
-            mcp.run(transport="streamable-http", host="0.0.0.0", port=8000)
+            mcp.run(
+                transport="sse",
+                host=os.getenv("MCP_HOST", "0.0.0.0"),
+                port=resolve_port(),
+                middleware=build_http_middleware(),
+                host_origin_protection=False,
+                allowed_origins=resolve_cors_origins(),
+                show_banner=False,
+            )
         else:
-            raise ValueError(f"Unsupported transport: {transport}")
-            
-        # Note: If we reach here, the server has stopped
-        logger.info("MCP Server is running...")
-        while True:
-            pass  # Keep the process alive
-    except Exception as e:
-        logger.error(f"Error running MCP server: {str(e)}")
-        print(f"❌ MCP Server error: {str(e)}")
+            mcp.run(
+                transport="streamable-http",
+                host=os.getenv("MCP_HOST", "0.0.0.0"),
+                port=resolve_port(),
+                middleware=build_http_middleware(),
+                host_origin_protection=False,
+                allowed_origins=resolve_cors_origins(),
+                show_banner=False,
+                stateless_http=os.getenv(
+                    "MCP_STATELESS_HTTP", "false"
+                ).strip().lower()
+                in {"1", "true", "yes"},
+            )
+    except Exception as exc:
+        logger.error(f"Error running MCP server: {exc}")
         return
-        
-    print("✅ MCP Server stopped")
 
 
 if __name__ == "__main__":
