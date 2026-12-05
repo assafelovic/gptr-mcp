@@ -6,10 +6,11 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - MCP_TRANSPORT=sse
+      - MCP_TRANSPORT=streamable-http
       - DOCKER_CONTAINER=true
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - TAVILY_API_KEY=${TAVILY_API_KEY}
+      - MCP_ALLOWED_ORIGINS=*
       - PYTHONUNBUFFERED=1
     env_file:
       - .env

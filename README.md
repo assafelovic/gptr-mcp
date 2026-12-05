@@ -162,15 +162,14 @@ docker network connect n8n-mcp-net gptr-mcp
 
 Once the server is running, you'll see output indicating that the server is ready to accept connections. You can verify it's working by:
 
-1. **SSE Endpoint**: Access the Server-Sent Events endpoint at http://localhost:8000/sse to get a session ID
-2. **MCP Communication**: Use the session ID to send MCP messages to http://localhost:8000/messages/?session_id=YOUR_SESSION_ID
-3. **Testing**: Run the test script with `python test_mcp_server.py`
+1. **Health Check**: `GET http://localhost:8000/health`
+2. **Streamable HTTP**: Connect MCP clients to `http://localhost:8000/mcp`
+3. **Testing**: Run `python tests/test_mcp_server.py --url http://localhost:8000/mcp`
 
 **Important for Docker/n8n Integration:**
 - The server binds to `0.0.0.0:8000` to work with Docker containers
-- Uses SSE transport for web-based MCP communication  
-- Session management requires getting a session ID from `/sse` endpoint first
-- Each client connection needs a unique session ID for proper communication
+- Uses Streamable HTTP for modern web and n8n MCP clients
+- Legacy SSE remains available with `MCP_TRANSPORT=sse`
 
 ## 🚦 Transport Modes & Best Practices
 
@@ -181,8 +180,8 @@ The GPT Researcher MCP server supports multiple transport protocols and automati
 | Transport | Use Case | When to Use |
 |-----------|----------|-------------|
 | **STDIO** | Claude Desktop, Local MCP clients | Default for local development |
-| **SSE** | Docker, Web clients, n8n integration | Auto-enabled in Docker |
-| **Streamable HTTP** | Modern web deployments | Advanced web deployments |
+| **SSE** | Legacy Docker/Web MCP clients | Set `MCP_TRANSPORT=sse` |
+| **Streamable HTTP** | Docker, web, and n8n clients | Default in Docker |
 
 ### Automatic Detection
 
@@ -195,12 +194,12 @@ python server.py
 
 # Docker environment  
 docker run gptr-mcp
-# ➜ Auto-detects Docker, uses SSE transport
+# ➜ Auto-detects Docker and uses Streamable HTTP at /mcp
 
 # Manual override
-export MCP_TRANSPORT=sse
+export MCP_TRANSPORT=streamable-http
 python server.py
-# ➜ Forces SSE transport
+# ➜ Forces Streamable HTTP
 ```
 
 ### Environment Variables
@@ -209,6 +208,10 @@ python server.py
 |----------|-------------|---------|---------|
 | `MCP_TRANSPORT` | Force specific transport | `stdio` | `sse`, `streamable-http` |
 | `DOCKER_CONTAINER` | Force Docker mode | Auto-detected | `true` |
+| `PORT` | HTTP listening port | `8000` | `8000` |
+| `MCP_HOST` | HTTP bind address | `0.0.0.0` | `127.0.0.1` |
+| `MCP_ALLOWED_ORIGINS` | Browser CORS origins | `*` | `https://example.com` |
+| `MCP_STATELESS_HTTP` | Use stateless HTTP sessions | `false` | `true` |
 
 ### Configuration Examples
 
@@ -231,7 +234,7 @@ python server.py
 #### For Docker/Web Deployment
 ```bash
 # Set transport explicitly for web deployment
-export MCP_TRANSPORT=sse
+export MCP_TRANSPORT=streamable-http
 python server.py
 
 # Or use Docker (auto-detects)
@@ -243,7 +246,7 @@ docker-compose up -d
 # Use the container name as hostname
 docker run --name gptr-mcp -p 8000:8000 gptr-mcp
 
-# In n8n, connect to: http://gptr-mcp:8000/sse
+# In n8n, connect to: http://gptr-mcp:8000/mcp
 ```
 
 ### Transport Endpoints
@@ -251,13 +254,14 @@ docker run --name gptr-mcp -p 8000:8000 gptr-mcp
 When using SSE or HTTP transports:
 
 - **Health Check**: `GET /health`
+- **Streamable HTTP**: `POST /mcp`
 - **SSE Endpoint**: `GET /sse` (get session ID)
 - **MCP Messages**: `POST /messages/?session_id=YOUR_SESSION_ID`
 
 ### Best Practices
 
 1. **Local Development**: Use default STDIO for Claude Desktop
-2. **Production**: Use Docker with automatic SSE detection
+2. **Production**: Use Docker with Streamable HTTP
 3. **Testing**: Use health endpoints to verify connectivity
 4. **n8n Integration**: Always use container networking with Docker
 5. **Web Deployment**: Consider Streamable HTTP for modern clients
@@ -398,47 +402,28 @@ If you encounter issues while running the MCP server:
 2. **n8n Integration Issues**:
    - Ensure both containers are on the same Docker network
    - Use the container name `gptr-mcp` as the hostname in n8n
-   - Set the MCP server URL to: `http://gptr-mcp:8000/sse`
-
-3. **Session ID Issues**:
-   - The server uses SSE transport which requires session management
-   - First, get a session ID by connecting to `/sse` endpoint
-   - Use the session ID in subsequent MCP requests: `/messages/?session_id=YOUR_ID`
-   - Each client needs its own session ID
+   - Set the MCP server URL to: `http://gptr-mcp:8000/mcp`
 
 ### n8n MCP Integration Steps
 
-1. **Get Session ID**:
-   ```bash
-   curl http://gptr-mcp:8000/sse
-   # Look for: data: /messages/?session_id=XXXXX
-   ```
+Use an MCP-compatible n8n node or HTTP MCP client with the server URL:
 
-2. **Initialize MCP**:
-   ```bash
-   curl -X POST http://gptr-mcp:8000/messages/?session_id=YOUR_SESSION_ID \
-     -H "Content-Type: application/json" \
-     -d '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {"roots": {"listChanged": true}}, "clientInfo": {"name": "n8n-client", "version": "1.0.0"}}}'
-   ```
+```text
+http://gptr-mcp:8000/mcp
+```
 
-3. **Call Tools**:
-   ```bash
-   curl -X POST http://gptr-mcp:8000/messages/?session_id=YOUR_SESSION_ID \
-     -H "Content-Type: application/json" \
-     -d '{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "quick_search", "arguments": {"query": "test"}}}'
-   ```
+For Streamable HTTP clients, MCP initialization and tool calls are handled by the MCP SDK.
 
 ### Testing the Server
 
 Run the included test script to verify functionality:
 
 ```bash
-python test_mcp_server.py
+python tests/test_mcp_server.py --url http://localhost:8000/mcp
 ```
 
 This will test:
-- SSE connection and session ID retrieval
-- MCP initialization  
+- MCP initialization
 - Tool discovery and execution
 
 ### Claude Desktop Issues
@@ -468,7 +453,7 @@ If your MCP server isn't working with Claude Desktop:
    - Check file permissions on your server.py file
 
 5. **Still not working?**
-   - Test the server manually: `python server.py` (should show STDIO transport message)
+   - Test stdio manually with `python server.py`; startup logs are written to stderr and protocol messages stay on stdout
    - Check Claude Desktop logs (if available)
    - Try the alternative script method from the integration section above
 

@@ -13,6 +13,22 @@ logger.configure(handlers=[{"sink": sys.stderr, "level": "INFO"}])
 
 # Research store to track ongoing research topics and contexts
 research_store = {}
+MAX_RESEARCH_QUERY_LENGTH = 4000
+
+
+def validate_research_query(query: Any) -> Tuple[bool, str]:
+    """Validate and normalize a research query used by tools and resources."""
+    if not isinstance(query, str):
+        return False, "Query must be a string."
+    normalized = query.strip()
+    if not normalized:
+        return False, "Query must not be empty."
+    if len(normalized) > MAX_RESEARCH_QUERY_LENGTH:
+        return (
+            False,
+            f"Query exceeds the maximum length of {MAX_RESEARCH_QUERY_LENGTH} characters.",
+        )
+    return True, normalized
 
 # API Response Utilities
 def create_error_response(message: str) -> Dict[str, Any]:
@@ -58,14 +74,20 @@ def format_sources_for_response(sources: List[Dict[str, Any]]) -> List[Dict[str,
     Returns:
         Formatted source list for API responses
     """
-    return [
-        {
-            "title": source.get("title", "Unknown"),
-            "url": source.get("url", ""),
-            "content_length": len(source.get("content", ""))
-        }
-        for source in sources
-    ]
+    if not sources:
+        return []
+
+    formatted = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        content = source.get("content") or ""
+        formatted.append({
+            "title": source.get("title") or "Unknown",
+            "url": source.get("url") or "",
+            "content_length": len(content) if isinstance(content, str) else 0
+        })
+    return formatted
 
 
 def format_context_with_sources(topic: str, context: str, sources: List[Dict[str, Any]]) -> str:
@@ -80,10 +102,16 @@ def format_context_with_sources(topic: str, context: str, sources: List[Dict[str
     Returns:
         Formatted context string with sources
     """
-    formatted_context = f"## Research: {topic}\n\n{context}\n\n"
+    formatted_context = f"## Research: {topic}\n\n{context or ''}\n\n"
     formatted_context += "## Sources:\n"
-    for i, source in enumerate(sources):
-        formatted_context += f"{i+1}. {source.get('title', 'Unknown')}: {source.get('url', '')}\n"
+    for i, source in enumerate(sources or []):
+        if isinstance(source, dict):
+            title = source.get("title") or "Unknown"
+            url = source.get("url") or ""
+        else:
+            title = "Unknown"
+            url = ""
+        formatted_context += f"{i+1}. {title}: {url}\n"
     return formatted_context
 
 
@@ -100,9 +128,9 @@ def store_research_results(topic: str, context: str, sources: List[Dict[str, Any
         formatted_context: Optional pre-formatted context
     """
     research_store[topic] = {
-        "context": formatted_context or context,
-        "sources": sources,
-        "source_urls": source_urls
+        "context": formatted_context or (context or ""),
+        "sources": sources or [],
+        "source_urls": source_urls or []
     }
 
 
